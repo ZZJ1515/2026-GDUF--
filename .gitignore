@@ -1,0 +1,32 @@
+# 数据快照（官方快照解压到 data/，不入库）
+data/
+
+# 样例数据的特征缓存与样例运行产物
+data_sample/dataset.pkl
+models_sample/
+reports_sample/
+
+# 训练产物、预测输出与提交文件
+models/
+output/*
+!output/.gitkeep
+submissions/
+dist/
+*.tar
+
+# 回测明细（指标汇总 reports/backtest_metrics.json 保留）
+reports/*.csv
+reports/*.png
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
