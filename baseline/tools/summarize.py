@@ -1,7 +1,8 @@
 import json, sys, statistics as st
 
 prefix = sys.argv[1]            # 例如 reports_seed 或 reports_reg
-seeds = range(1, 6)
+n = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+seeds = range(1, n + 1)
 rows = [json.load(open(f"{prefix}{s}/backtest_metrics.json")) for s in seeds]
 
 def get(r, key):

@@ -1,5 +1,6 @@
 """加载模型，在指定交易日选出 Top5 股票并等权配置。
 
+最终方案：各标签口径（demean / rank）下取种子平均预测 → 当日横截面百分位排名 → 口径间平均。
 输出 output/result.csv，列为 stock_id,weight，共 5 行、权重合计为 1。
 """
 from __future__ import annotations
@@ -17,9 +18,23 @@ import features as F
 TOP_N = 5
 
 
+def blend_scores(frame: pd.DataFrame, models: list[tuple[str, lgb.Booster]],
+                 features: list[str]) -> np.ndarray:
+    """models: [(mode, booster), ...]。返回与 frame 行对齐的综合得分。"""
+    X = frame[features]
+    by_mode: dict[str, list[np.ndarray]] = {}
+    for mode, booster in models:
+        by_mode.setdefault(mode, []).append(booster.predict(X))
+    ranks = []
+    for mode in sorted(by_mode):
+        pred = np.mean(by_mode[mode], axis=0)
+        ranks.append(pd.Series(pred).rank(pct=True).to_numpy())
+    return np.mean(ranks, axis=0)
+
+
 def predict_for_date(
     dataset: pd.DataFrame,
-    model: lgb.Booster,
+    models: list[tuple[str, lgb.Booster]],
     features: list[str],
     date: str,
     top_n: int = TOP_N,
@@ -29,9 +44,8 @@ def predict_for_date(
     if frame.empty:
         available = dataset["date"].max().date()
         raise SystemExit(f"{date} 无可用特征；数据快照最新日期为 {available}")
-    for col in features:
-        frame[col] = frame[col].fillna(frame[col].median()).fillna(0.0)
-    frame["score"] = model.predict(frame[features])
+    frame = frame.reset_index(drop=True)
+    frame["score"] = blend_scores(frame, models, features)
     frame = frame.dropna(subset=["score"])
     if len(frame) < top_n:
         raise SystemExit(f"{date} 可评分股票仅 {len(frame)} 只，不足 {top_n} 只")
@@ -45,6 +59,13 @@ def predict_for_date(
     )
 
 
+def load_models(model_dir: Path, meta: dict) -> list[tuple[str, lgb.Booster]]:
+    return [
+        (e["mode"], lgb.Booster(model_file=str(model_dir / e["file"])))
+        for e in meta["models"]
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="data")
@@ -55,21 +76,22 @@ def main() -> None:
 
     dataset = F.build_dataset(args.data, cache=True)
     target = args.date or str(dataset["date"].max().date())
-    model = lgb.Booster(model_file=str(Path(args.models) / "lightgbm.txt"))
-    features = json.loads((Path(args.models) / "features.json").read_text(encoding="utf-8"))
+    model_dir = Path(args.models)
+    features = json.loads((model_dir / "features.json").read_text(encoding="utf-8"))
 
-    meta_path = Path(args.models) / "meta.json"
-    if meta_path.exists():
-        train_end = pd.Timestamp(json.loads(meta_path.read_text(encoding="utf-8"))["train_end"])
-        if train_end >= pd.Timestamp(target):
-            raise SystemExit(
-                f"模型训练截止 {train_end.date()} 不早于预测日 {target}：训练标签已用到预测日之后的价格。"
-                "请用冻结到 T 的数据重新运行 train.py"
-            )
-    else:
-        print("warning: models/meta.json 不存在，无法校验模型训练截止日")
+    meta_path = model_dir / "meta.json"
+    if not meta_path.exists():
+        raise SystemExit("models/meta.json 不存在，请先运行 train.py")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    train_end = pd.Timestamp(meta["train_end"])
+    if train_end >= pd.Timestamp(target):
+        raise SystemExit(
+            f"模型训练截止 {train_end.date()} 不早于预测日 {target}：训练标签已用到预测日之后的价格。"
+            "请用冻结到 T 的数据重新运行 train.py"
+        )
+    models = load_models(model_dir, meta)
 
-    result = predict_for_date(dataset, model, features, target)
+    result = predict_for_date(dataset, models, features, target)
     if len(result) != TOP_N:
         raise SystemExit(f"预测结果应为 {TOP_N} 行，实际 {len(result)} 行")
     if result["stock_id"].duplicated().any():
@@ -83,7 +105,8 @@ def main() -> None:
     result.to_csv(out, index=False, encoding="utf-8")
     print(
         f"saved {len(result)} rows to {out} (date={target}, "
-        f"weight_sum={weight_sum:.4f}, top={','.join(result['stock_id'])}"
+        f"weight_sum={weight_sum:.4f}, top={','.join(result['stock_id'])}, "
+        f"n_models={len(models)})"
     )
 
 

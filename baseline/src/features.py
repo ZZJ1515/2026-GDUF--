@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -20,12 +21,40 @@ FEATURES = [
     "beta_60", "corr_60", "skew_20", "kurt_20",
     "idx_ret_5", "idx_ret_20", "idx_ret_60", "idx_vol_20",
     "breadth", "dispersion",
+    # v2 新增：隔夜/日内收益拆分、流动性、彩票效应、下偏波动、量价背离
+    "gap_5", "intraday_5", "ret_20_skip1", "illiq_20", "max_ret_20",
+    "dvol_20", "vol_ratio", "turnover_ratio", "corr_vp_20", "range_pos_60",
+    # v3 新增：规模、成交额集中度、换手不稳、涨停次数、特质动量
+    "log_mktcap", "amt_conc_20", "turnover_cv_20", "limit_up_20", "idiosyn_mom_20",
 ]
 LABEL = "fwd_ret_5"
+LABEL_10 = "fwd_ret_10"       # 辅助标签：T+1 开盘到 T+10 开盘，仅用于多周期集成
+LABEL_20 = "fwd_ret_20"       # 辅助标签：T+1 开盘到 T+20 开盘
+LABEL_RANK = "xs_rank"        # 当日横截面百分位（-1..1），只保留相对强弱
+LABEL_DEMEAN = "xs_demean"    # 当日横截面去均值收益，剥离市场共同涨跌
 MARKET_FEATURES = ["idx_ret_5", "idx_ret_20", "idx_ret_60", "idx_vol_20", "breadth", "dispersion"]
-CS_BASE = ["ret_1", "ret_5", "ret_20", "ret_60", "vol_20", "rsi_14", "log_amount_20", "turnover_20", "range_pos_20", "dd_60"]
+CS_BASE = [
+    "ret_1", "ret_5", "ret_10", "ret_20", "ret_60", "ret_20_skip1",
+    "vol_20", "vol_60", "vol_ratio",
+    "rsi_14", "log_amount_20", "turnover_20", "turnover_ratio", "illiq_20",
+    "range_pos_20", "range_pos_60", "dd_60", "high_52w_gap", "low_52w_gap",
+    "beta_60", "skew_20", "kurt_20", "max_ret_20", "gap_5", "intraday_5",
+    "amount_ratio", "corr_vp_20",
+    "log_mktcap", "amt_conc_20", "turnover_cv_20", "limit_up_20", "idiosyn_mom_20",
+]
 MODEL_FEATURES = [f for f in FEATURES if f not in MARKET_FEATURES] + [f"cs_{name}" for name in CS_BASE]
 
+# v1（原始 35 维）保留一份，便于回测脚本做同口径对照；新增特征按上方列表追加。
+MODEL_FEATURES_V1 = [
+    "ret_1", "ret_5", "ret_10", "ret_20", "ret_60", "ret_120", "vol_20", "vol_60",
+    "ma_gap_5", "ma_gap_10", "ma_gap_20", "ma_gap_60", "rsi_14", "range_pos_20", "dd_60",
+    "high_52w_gap", "low_52w_gap", "volume_ratio", "amount_ratio", "turnover_20",
+    "log_amount_20", "beta_60", "corr_60", "skew_20", "kurt_20",
+] + [
+    "cs_ret_1", "cs_ret_5", "cs_ret_20", "cs_ret_60", "cs_vol_20", "cs_rsi_14",
+    "cs_log_amount_20", "cs_turnover_20", "cs_range_pos_20", "cs_dd_60",
+]
+MODEL_FEATURES = MODEL_FEATURES_V1
 ALIASES = {
     "stock_code": "code", "股票代码": "code",
     "date": "date", "日期": "date",
@@ -155,6 +184,26 @@ def build_features(wide: dict[str, pd.DataFrame], index: pd.DataFrame) -> pd.Dat
     feats["turnover_20"] = turnover.rolling(20).mean()
     feats["log_amount_20"] = np.log1p(amount.rolling(20).mean())
 
+    # --- v2 特征：把日收益拆成隔夜与日内两段，二者在 A 股方向往往相反 ---
+    prev_close = close.shift(1)
+    gap = open_px / prev_close - 1.0
+    intraday = close / open_px - 1.0
+    feats["gap_5"] = gap.rolling(5).mean()
+    feats["intraday_5"] = intraday.rolling(5).mean()
+    # 跳过最近 1 日的 20 日动量，避开短期反转对动量的污染
+    feats["ret_20_skip1"] = close.shift(1) / close.shift(20) - 1.0
+    # Amihud 非流动性：单位成交额带来的价格冲击，小盘/流动性差的股票此值更高
+    feats["illiq_20"] = (ret.abs() / amount.replace(0, np.nan)).rolling(20).mean() * 1e9
+    # 彩票偏好：近 20 日单日最大涨幅，抬升过快的股票其后 5 日往往偏弱
+    feats["max_ret_20"] = ret.rolling(20).max()
+    feats["dvol_20"] = ret.clip(upper=0).rolling(20).std()
+    feats["vol_ratio"] = ret.rolling(20).std() / ret.rolling(60).std().replace(0, np.nan)
+    feats["turnover_ratio"] = turnover.rolling(5).mean() / turnover.rolling(20).mean().replace(0, np.nan)
+    vol_chg = volume.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+    feats["corr_vp_20"] = ret.rolling(20).corr(vol_chg)
+    low60, high60 = low.rolling(60).min(), high.rolling(60).max()
+    feats["range_pos_60"] = (close - low60) / (high60 - low60).replace(0, np.nan)
+
     idx_close = index.set_index("date")["close"].reindex(close.index).astype(float)
     idx_ret = idx_close.pct_change(fill_method=None)
     win = 60
@@ -165,6 +214,32 @@ def build_features(wide: dict[str, pd.DataFrame], index: pd.DataFrame) -> pd.Dat
     feats["corr_60"] = ret.rolling(60).corr(idx_ret)
     feats["skew_20"] = ret.rolling(20).skew()
     feats["kurt_20"] = ret.rolling(20).kurt()
+
+    # --- v3 特征：规模、成交额结构、换手稳定性、涨停、特质动量 ---
+    # 数据里没有市值，但 成交额 / 换手率 = 流通市值（元），取 20 日中位数压掉异常值
+    mktcap = (amount / turnover.where(turnover > 0)).where(close.notna())
+    feats["log_mktcap"] = np.log(mktcap.rolling(20, min_periods=10).median())
+    # 成交额集中度：20 日内最大单日成交额占比，越高说明"一天把量放完"
+    amount_20 = amount.rolling(20, min_periods=10)
+    feats["amt_conc_20"] = amount_20.max() / amount_20.sum().replace(0, np.nan)
+    # 换手率不稳：20 日换手率的变异系数
+    turnover_20 = turnover.rolling(20, min_periods=10)
+    feats["turnover_cv_20"] = turnover_20.std() / turnover_20.mean().replace(0, np.nan)
+    # 近 20 日涨停次数，涨跌停幅度按板块区分（创业板/科创板 20%，其余 10%）
+    limit = pd.Series(
+        [0.195 if str(c)[:2] in ("30", "68") else 0.095 for c in close.columns],
+        index=close.columns,
+    )
+    feats["limit_up_20"] = ret.ge(limit - 0.005).rolling(20, min_periods=10).sum()
+    # 特质动量：20 日收益扣掉 beta 传导的市场部分
+    feats["idiosyn_mom_20"] = close.pct_change(20, fill_method=None) - feats["beta_60"].mul(
+        idx_ret.rolling(20, min_periods=10).sum(), axis=0
+    )
+
+    # 横截面排名在宽表上按行计算，等价于按日 groupby.rank，但快一个数量级。
+    # 排名把"当期市场水位"消掉，只留下同一时点股票之间的相对位置。
+    for name in CS_BASE:
+        feats[f"cs_{name}"] = feats[name].rank(axis=1, pct=True)
 
     stack = pd.concat(feats, axis=1)
     stack.columns = pd.MultiIndex.from_product([list(feats), close.columns], names=["feature", "code"])
@@ -189,13 +264,22 @@ def build_features(wide: dict[str, pd.DataFrame], index: pd.DataFrame) -> pd.Dat
     label = fwd.stack(future_stack=True).rename(LABEL).reset_index()
     label.columns = ["date", "code", LABEL]
     long = long.merge(label, on=["date", "code"], how="left")
+    for horizon, name in ((10, LABEL_10), (20, LABEL_20)):
+        aux = (open_px.shift(-horizon) / open_px.shift(-1) - 1.0)
+        aux = aux.stack(future_stack=True).rename(name).reset_index()
+        aux.columns = ["date", "code", name]
+        long = long.merge(aux, on=["date", "code"], how="left")
 
     hist = wide["hist_days"].stack(future_stack=True).rename("hist_days").reset_index()
     hist.columns = ["date", "code", "hist_days"]
     long = long.merge(hist, on=["date", "code"], how="left")
-    for name in CS_BASE:
-        long[f"cs_{name}"] = long.groupby("date")[name].rank(pct=True)
-    for col in FEATURES + [f"cs_{name}" for name in CS_BASE] + [LABEL]:
+    # 选股只比较同一时点的相对强弱，把标签里的市场共同涨跌去掉可以少学一半噪声。
+    long[LABEL_DEMEAN] = long[LABEL] - long.groupby("date")[LABEL].transform("mean")
+    long[LABEL_RANK] = long.groupby("date")[LABEL].rank(pct=True) * 2.0 - 1.0
+    keep = FEATURES + [f"cs_{name}" for name in CS_BASE] + [
+        LABEL, LABEL_10, LABEL_20, LABEL_DEMEAN, LABEL_RANK,
+    ]
+    for col in keep:
         long[col] = pd.to_numeric(long[col], errors="coerce").astype("float32")
     return long
 
@@ -213,6 +297,8 @@ DATA_FILES = [
 
 def _cache_is_fresh(data_dir: Path, cache_path: Path) -> bool:
     """缓存早于任一原始文件时失效，避免换了快照却读到旧特征。"""
+    if not cache_path.exists():
+        return False
     sources = [data_dir / name for name in DATA_FILES if (data_dir / name).exists()]
     if not sources:
         return False
@@ -220,13 +306,32 @@ def _cache_is_fresh(data_dir: Path, cache_path: Path) -> bool:
     return cache_path.stat().st_mtime >= newest
 
 
+# 缓存文件同时记录了特征清单指纹：改了特征代码而原始行情没变时，旧缓存也必须重建。
+CACHE_VERSION = "v3-" + hashlib.md5(
+    "|".join(MODEL_FEATURES + [LABEL, LABEL_10, LABEL_20, LABEL_DEMEAN, LABEL_RANK]).encode("utf-8")
+).hexdigest()[:8]
+
+
+def _read_cache(cache_path: Path) -> pd.DataFrame | None:
+    if not cache_path.exists():
+        return None
+    try:
+        obj = pd.read_pickle(cache_path)
+    except Exception:  # 缓存损坏或来自旧格式，直接重建
+        return None
+    if isinstance(obj, dict) and obj.get("version") == CACHE_VERSION:
+        return obj["data"]
+    return None
+
+
 def build_dataset(data_dir: str | Path = "data", cache: bool = True) -> pd.DataFrame:
     data_dir = Path(data_dir)
     cache_path = data_dir / "dataset.pkl"
-    if cache and cache_path.exists() and _cache_is_fresh(data_dir, cache_path):
-        return pd.read_pickle(cache_path)
-    if cache and cache_path.exists():
-        print("dataset cache is older than raw data, rebuilding")
+    if cache and _cache_is_fresh(data_dir, cache_path):
+        cached = _read_cache(cache_path)
+        if cached is not None:
+            return cached
+        print("dataset cache was built by another feature version, rebuilding")
     raw = load_data(data_dir)
     last_date = raw["prices"]["date"].max()
     calendar = pd.DatetimeIndex(raw["calendar"]["trade_date"].sort_values().unique())
@@ -239,7 +344,7 @@ def build_dataset(data_dir: str | Path = "data", cache: bool = True) -> pd.DataF
     long = long.sort_values(["date", "code"]).reset_index(drop=True)
     if cache:
         try:
-            long.to_pickle(cache_path)
+            pd.to_pickle({"version": CACHE_VERSION, "data": long}, cache_path)
         except OSError:
             print(f"warning: {cache_path} 不可写，跳过特征缓存（不影响本次运行）")
     return long

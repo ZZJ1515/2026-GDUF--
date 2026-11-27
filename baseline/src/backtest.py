@@ -56,6 +56,37 @@ def summarize(weekly: pd.DataFrame) -> dict:
         "avg_rank_ic": float(weekly["rank_ic"].mean()),
     }
 
+LABEL_COL = {5: F.LABEL, 10: "fwd_ret_10", 20: "fwd_ret_20"}
+
+
+def lightgbm_scores(train_frame, test_frame, overrides, label_mode, n_avg=1,
+                    horizons=(5,), cutoffs=None):
+    X = test_frame[F.MODEL_FEATURES]
+    base_seed = overrides.get("random_state", 42)
+
+    def predict_mode(mode, h):
+        col = LABEL_COL[h]
+        frame = train_frame
+        if cutoffs is not None:
+            frame = frame[frame["date"] <= cutoffs[h]]  # 长周期标签用更早的截止日
+        frame = frame.dropna(subset=[col])
+        preds = []
+        for i in range(n_avg):
+            ov = {**overrides, "random_state": base_seed + 1000 * i}
+            model = T.fit_model(frame, ov, mode, col)
+            preds.append(model.predict(X))
+        return np.mean(preds, axis=0)
+
+    if label_mode != "blend":
+        return predict_mode(label_mode, 5)
+
+    dates = test_frame["date"]
+    ranks = []
+    for h in horizons:
+        for mode in ("demean", "rank"):
+            pred = pd.Series(predict_mode(mode, h), index=test_frame.index)
+            ranks.append(pred.groupby(dates).rank(pct=True))
+    return (sum(ranks) / len(ranks)).to_numpy()
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -63,7 +94,11 @@ def main() -> None:
     parser.add_argument("--out", default="reports")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--set", nargs="*", default=[])
+    parser.add_argument("--label-mode", default="raw", choices=["raw", "demean", "rank", "blend"])
+    parser.add_argument("--avg", type=int, default=1)
+    parser.add_argument("--horizons", default="5")
     args = parser.parse_args()
+    horizons = [int(x) for x in args.horizons.split(",")]
 
     overrides = {"random_state": args.seed}
     for item in args.set:
@@ -81,18 +116,18 @@ def main() -> None:
     for year in years:
         test_start = pd.Timestamp(f"{year}-01-01")
         prior_dates = calendar[calendar < test_start]
-        if len(prior_dates) <= PURGE_DAYS:
+        if len(prior_dates) <= max(PURGE_DAYS, max(horizons)):
             continue
         train_cutoff = prior_dates[-1 - PURGE_DAYS]
         train_frame = frame[frame["date"] <= train_cutoff]
+        cutoffs = {h: prior_dates[-1 - max(h, PURGE_DAYS)] for h in horizons}
         test_frame = frame[(frame["date"] >= test_start) & (frame["date"] < f"{year + 1}-01-01")]
         if len(train_frame) < 5000 or len(test_frame) == 0:
             continue
         print(f"{year}: train={len(train_frame)} (<= {train_cutoff.date()}), test={len(test_frame)}")
 
-        model = T.fit_model(train_frame, overrides)
         predictions = {
-            "lightgbm": model.predict(test_frame[F.MODEL_FEATURES]),
+            "lightgbm": lightgbm_scores(train_frame, test_frame, overrides, args.label_mode, args.avg, horizons, cutoffs),
             "reversal_5d": -test_frame["ret_5"].fillna(0.0).to_numpy(),
         }
         random_scores = np.empty(len(test_frame))
@@ -117,6 +152,9 @@ def main() -> None:
         "period": f"{int(weekly['year'].min())}-{int(weekly['year'].max())}",
         "top_n": TOP_N,
         "purge_days": PURGE_DAYS,
+        "avg": args.avg,
+        "label_mode": args.label_mode,
+        "overrides": overrides,
         "overall": {name: summarize(group) for name, group in weekly.groupby("model")},
         "by_year": {
             f"{name}_{year}": summarize(group)
